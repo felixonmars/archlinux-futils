@@ -1704,6 +1704,10 @@ if TEXTUAL_ERROR is None:
             self.apply_action(self.store.switch, plan.label, None, None,
                               plan.catalog, select=plan.label)
 
+        @on(DataTable.RowSelected, "#providers")
+        def provider_selected(self):
+            self.action_use()
+
         def action_use(self):
             provider = self.selected_provider()
             if provider:

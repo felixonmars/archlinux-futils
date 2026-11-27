@@ -516,6 +516,21 @@ class TuiTest(ProviderFixture, unittest.IsolatedAsyncioTestCase):
         temporary.write_text(text)
         os.replace(temporary, path)
 
+    async def test_enter_switches_selected_provider(self):
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            await self.select(pilot, "RelayB")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(type(self.app.screen).__name__, "ModelsScreen")
+            await pilot.press("enter")
+            await pilot.pause()
+            config = self.config_of(self.home)
+            self.assertEqual(
+                str(config["model_providers"]["OpenAI"]["name"]),
+                "OpenAI-RelayB")
+            self.assertEqual(str(config["model"]), BETA[0])
+            self.assertIn("Using RelayB", app_message(self.app))
+
     async def test_flows(self):
         app = self.app
         async with app.run_test(size=(120, 40)) as pilot:
