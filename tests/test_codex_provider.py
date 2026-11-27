@@ -58,7 +58,10 @@ class CatalogHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         REQUESTS.append((self.path, self.headers.get("Authorization")))
         path = urlparse(self.path).path
-        if path == "/codex/models":
+        if self.headers.get("User-Agent", "").startswith("Python-urllib/"):
+            body = b'{"error": "browser_signature_banned", "error_code": 1010}'
+            status = 403
+        elif path == "/codex/models":
             body = json.dumps({"models": Fixture.alpha}).encode()
             status = 200
         elif path == "/openai/models":
