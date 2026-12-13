@@ -3534,6 +3534,11 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
     let sendChain = Promise.resolve();
     let pendingInput = '';
     let inputTimer;
+    let inputSending = false;
+    let pollTimer;
+    let polling = false;
+    let pollAgain = false;
+    let interactiveUntil = 0;
     let resizeTimer;
     let requestedSize;
     let wasActive = container.dataset.active === 'true';
@@ -3581,6 +3586,25 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
       return sendChain;
     }
 
+    function pollDelay() {
+      if (document.hidden) return 500;
+      return performance.now() < interactiveUntil ? 60 : 250;
+    }
+
+    function schedulePoll(delay = pollDelay()) {
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(poll, delay);
+    }
+
+    function wakePoll() {
+      if (expired || redirecting) return;
+      if (polling) {
+        pollAgain = true;
+        return;
+      }
+      schedulePoll(0);
+    }
+
     function dimensions() {
       const size = fit.proposeDimensions() || {cols: terminal.cols, rows: terminal.rows};
       return {cols: Math.max(10, Math.min(500, size.cols)), rows: Math.max(2, Math.min(200, size.rows))};
@@ -3600,18 +3624,31 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
       await send({action: 'resize', ...size});
     }
 
+    function flushInput() {
+      inputTimer = null;
+      if (inputSending || !pendingInput || inputFailed || expired) return;
+      const bytes = new TextEncoder().encode(pendingInput);
+      pendingInput = '';
+      inputSending = true;
+      let requests = Promise.resolve();
+      for (let start = 0; start < bytes.length; start += 8192) {
+        requests = send({action: 'input', data: btoa(String.fromCharCode(...bytes.subarray(start, start + 8192)))});
+      }
+      requests.then(() => {
+        inputSending = false;
+        interactiveUntil = performance.now() + 1500;
+        if (pendingInput && !inputFailed && !expired && !inputTimer) {
+          inputTimer = setTimeout(flushInput, 10);
+        }
+        if (!inputFailed) wakePoll();
+      });
+    }
+
     terminal.onData(data => {
       if (!running || !attached || inputFailed || expired) return;
       pendingInput += data;
-      if (inputTimer) return;
-      inputTimer = setTimeout(() => {
-        inputTimer = null;
-        const bytes = new TextEncoder().encode(pendingInput);
-        pendingInput = '';
-        for (let start = 0; start < bytes.length; start += 8192) {
-          send({action: 'input', data: btoa(String.fromCharCode(...bytes.subarray(start, start + 8192)))});
-        }
-      }, 20);
+      if (inputSending || inputTimer) return;
+      inputTimer = setTimeout(flushInput, 20);
     });
     new ResizeObserver(() => {
       clearTimeout(resizeTimer);
@@ -3693,7 +3730,9 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
     }
 
     async function poll() {
-      let delay = 250;
+      pollTimer = null;
+      polling = true;
+      let delay = pollDelay();
       let done = false;
       await enqueue(async () => {
         if (!attached) { await restore(); return; }
@@ -3706,7 +3745,14 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
           (result.status !== 'exited' || !result.rebuild || result.rebuild_id);
         if (result.more) delay = 0;
       });
-      if (!done && !expired && !redirecting) setTimeout(poll, error.textContent ? 1000 : delay);
+      polling = false;
+      if (!done && !expired && !redirecting) {
+        if (pollAgain) {
+          pollAgain = false;
+          delay = 0;
+        }
+        schedulePoll(error.textContent ? 1000 : delay);
+      }
     }
     poll();
   })();

@@ -220,11 +220,28 @@ const {gunzipSync} = require('node:zlib');
     await compare();
     await page.waitForTimeout(100);
     assert.match(fs.readFileSync(path.join(directory, 'input'), 'utf8'), /data/);
+    fs.rmSync(path.join(directory, 'input'), {force: true});
+    let inputRequests = 0;
+    await page.route('**/input', async route => {
+      inputRequests++;
+      await new Promise(resolve => setTimeout(resolve, 120));
+      await route.continue();
+    });
+    let frameRequests = 0;
+    const countFrames = request => {
+      if (request.url().includes('/frames?')) frameRequests++;
+    };
+    page.on('request', countFrames);
     await page.locator('.xterm-helper-textarea').focus();
-    await page.keyboard.type('hello');
-    await page.waitForTimeout(300);
+    await page.keyboard.type('slow input', {delay: 40});
+    await page.waitForTimeout(800);
     const input = fs.readFileSync(path.join(directory, 'input'), 'utf8').trim().split('\n').map(line => Buffer.from(JSON.parse(line).data, 'base64').toString()).join('');
-    assert.match(input, /hello/);
+    assert.match(input, /slow input/);
+    console.log(`Slow input: ${inputRequests} POSTs, ${frameRequests} frame polls`);
+    assert.ok(inputRequests <= 5, `coalesced slow input into ${inputRequests} requests`);
+    assert.ok(frameRequests >= 6, `interactive polling made ${frameRequests} frame requests`);
+    page.off('request', countFrames);
+    await page.unroute('**/input');
 
     setState({activity: 'waiting_for_input'});
     await page.waitForFunction(() => document.querySelector('#codex-status').textContent.includes('waiting for input'));
