@@ -521,6 +521,8 @@ class CodexIntegrationTest < Minitest::Test
     assert_equal 200, request('GET', "/codex/#{session.id}").status
     assert_includes request('GET', "/codex/#{session.id}").body, 'data-url="/buildd/codex/'
     terminal = request('GET', "/codex/#{session.id}").body
+    assert_includes terminal, 'id="codex-ctrl-d"'
+    assert_includes terminal, 'aria-label="Send Ctrl-D"'
     assert_includes terminal, 'https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/lib/xterm.js'
     assert_includes terminal, 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.js'
     assert_equal 3, terminal.scan(%r{(?:src|href)="https://cdn\.jsdelivr\.net/[^>]+integrity="sha384-[^"]+" crossorigin="anonymous"}).size

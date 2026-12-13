@@ -2886,6 +2886,9 @@ class WebApp
           #codex-history { flex: none; margin: .2rem 0; color: var(--muted); }
           #codex-terminal { flex: 1; min-height: 8rem; padding: 6px; overflow: hidden; overscroll-behavior: contain; border-radius: 5px; background: #000; font-family: var(--bulma-family-code); }
           #codex-terminal .xterm, #codex-terminal .xterm-viewport { touch-action: pan-y; overscroll-behavior-y: contain; }
+          .button.codex-ctrl-d { display: none; position: fixed; right: calc(.75rem + env(safe-area-inset-right)); bottom: calc(.75rem + env(safe-area-inset-bottom)); z-index: 15; align-items: center; justify-content: center; min-width: 4.5rem; height: 3rem; border-color: var(--moss); background: var(--moss); color: #fffef9; font-family: var(--bulma-family-code); font-weight: 600; box-shadow: 0 .3rem 1rem #17201840; touch-action: manipulation; }
+          .button.codex-ctrl-d:hover { border-color: #264d37; background: #264d37; color: #fffef9; }
+          .button.codex-ctrl-d:disabled { opacity: .45; }
           .build-columns { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 1.75rem; margin-top: 1.75rem; align-items: start; }
           .build-columns > *, .build-section { min-width: 0; }
           .build-list { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
@@ -2968,6 +2971,7 @@ class WebApp
           .top-link { bottom: 4.5rem; }
           .end-link { bottom: 1.25rem; }
           @media (max-width: 1000px) { .build-columns { grid-template-columns: minmax(0, 1fr); } }
+          @media (max-width: 720px), (pointer: coarse) { .button.codex-ctrl-d { display: inline-flex; } }
           @media (max-width: 540px) {
             main { width: calc(100% - 24px); padding-top: 1.25rem; }
             .masthead { padding-bottom: 1rem; margin-bottom: 1rem; }
@@ -3228,6 +3232,8 @@ class WebApp
           data-url="#{h(dashboard_path("codex/#{id}"))}" data-build-url="#{h(dashboard_path('builds/'))}"
           data-dashboard-url="#{h(dashboard_path)}" data-active="#{session.active?}"
           data-csrf="#{h(@session[:csrf])}"></div>
+        <button id="codex-ctrl-d" class="button codex-ctrl-d" type="button"
+          aria-label="Send Ctrl-D" title="Send Ctrl-D" disabled>Ctrl-D</button>
       </div>
       <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/lib/xterm.js" integrity="sha384-f/1U6Z9wM4D71a5eRXEZnyOTMOvjqxr2XLwh+Go1OvIl3L3tOcvUrzudnhbECwl4" crossorigin="anonymous"></script>
       <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.js" integrity="sha384-txoiwu4RR2GD3qySbaj+BbzibkLbSJRcfqGYMu6z1EqHil4A2dyBiBW5dlacG6OR" crossorigin="anonymous"></script>
@@ -3506,6 +3512,7 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
     const error = document.getElementById('codex-error');
     const rebuild = document.getElementById('codex-rebuild');
     const history = document.getElementById('codex-history');
+    const ctrlD = document.getElementById('codex-ctrl-d');
     const terminalStyle = getComputedStyle(container);
     const terminal = new Terminal({cols: 100, rows: 30, scrollback: 100000, disableStdin: true,
       fontSize: parseFloat(terminalStyle.fontSize), fontFamily: terminalStyle.fontFamily});
@@ -3545,7 +3552,9 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
     let redirecting = false;
 
     function enableInput() {
-      terminal.options.disableStdin = !running || !attached || inputFailed || expired;
+      const disabled = !running || !attached || inputFailed || expired;
+      terminal.options.disableStdin = disabled;
+      ctrlD.disabled = disabled;
     }
 
     function enqueue(operation) {
@@ -3644,11 +3653,23 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
       });
     }
 
-    terminal.onData(data => {
+    function queueInput(data, immediate = false) {
       if (!running || !attached || inputFailed || expired) return;
       pendingInput += data;
-      if (inputSending || inputTimer) return;
-      inputTimer = setTimeout(flushInput, 20);
+      if (inputSending) return;
+      if (immediate) {
+        clearTimeout(inputTimer);
+        inputTimer = null;
+        flushInput();
+      } else if (!inputTimer) {
+        inputTimer = setTimeout(flushInput, 20);
+      }
+    }
+
+    terminal.onData(data => queueInput(data));
+    ctrlD.addEventListener('click', () => {
+      queueInput('\x04', true);
+      terminal.focus();
     });
     new ResizeObserver(() => {
       clearTimeout(resizeTimer);

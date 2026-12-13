@@ -242,6 +242,18 @@ const {gunzipSync} = require('node:zlib');
     assert.ok(frameRequests >= 6, `interactive polling made ${frameRequests} frame requests`);
     page.off('request', countFrames);
     await page.unroute('**/input');
+    await page.setViewportSize({width: 390, height: 844});
+    await page.waitForFunction(() => {
+      const button = document.querySelector('#codex-ctrl-d');
+      return button.getClientRects().length > 0 && !button.disabled;
+    });
+    fs.rmSync(path.join(directory, 'input'), {force: true});
+    await page.locator('#codex-ctrl-d').click();
+    await page.waitForTimeout(150);
+    const ctrlDInput = fs.readFileSync(path.join(directory, 'input'), 'utf8').trim().split('\n').map(line => Buffer.from(JSON.parse(line).data, 'base64').toString()).join('');
+    assert.equal(ctrlDInput, '\x04');
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('xterm-helper-textarea')), true);
+    await page.setViewportSize({width: 1280, height: 1000});
 
     setState({activity: 'waiting_for_input'});
     await page.waitForFunction(() => document.querySelector('#codex-status').textContent.includes('waiting for input'));
