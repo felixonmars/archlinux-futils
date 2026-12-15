@@ -392,10 +392,16 @@ class CodexIntegrationTest < Minitest::Test
 
   def test_exit_schedules_exactly_one_overlay_retry_and_survives_recovery
     source = failed_build('example:nocheck', target_builder: 'builder@test', environment: {'KEEPCHROOT' => '1', 'SWITCHBRANCH' => '0'})
+    refresh = File.join(CODEX_TEST_ROOT, 'bin/archrv-refresh')
+    File.write(refresh, "#!/usr/bin/env ruby\nputs 'example'\n")
+    File.chmod(0o755, refresh)
+    @manager.refresh_from_remote
+    assert_equal ['example'], @manager.refresh_pending
     session = start_codex(source)
     input(session, '/exit')
     retry_id = wait_for { @manager.codex_sessions.first.rebuild_id }
     retry_build = wait_for { build = @manager.find(retry_id); build if build.terminal? }
+    assert_empty @manager.refresh_pending
     assert_equal 'succeeded', retry_build.status
     assert_equal 'example:nocheck', retry_build.command_line
     assert_equal 'builder@test', retry_build.target_builder
@@ -404,6 +410,7 @@ class CodexIntegrationTest < Minitest::Test
     @manager = BuildManager.new(service: @build_service, codex_service: @codex_service)
     @manager.start
     3.times { assert_equal retry_id, @manager.codex_sessions.first.rebuild_id }
+    assert_empty @manager.refresh_pending
     assert_equal 2, @manager.all_builds.size
     assert_equal 1, @build_service.starts.count(retry_id)
   end

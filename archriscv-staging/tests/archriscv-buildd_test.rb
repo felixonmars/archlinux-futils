@@ -1016,9 +1016,11 @@ class BuildRestartTest < Minitest::Test
   end
 
   def test_refresh_queue_keeps_failed_entries_and_continues_with_other_packages
-    refresh_request
     @service.stub(:start, nil) do
       @manager.enqueue('candidate-one')
+      # Refresh can report a package with an active build; a failed queue attempt
+      # must leave its pending entry intact.
+      refresh_request
       Open3.stub(:capture2e, ['', Struct.new(:success?).new(true)]) do
         assert_equal 303, post_request('/refresh/add', 'pkgbase=candidate-one&pkgbase=candidate-two&pkgbase=candidate-two&pkgbase=missing&pkgbase=bad%3Bname').status
         result = wait_for_refresh
@@ -1031,6 +1033,34 @@ class BuildRestartTest < Minitest::Test
         assert_equal result, new_manager.refresh_queue
       end
     end
+  end
+
+  def test_new_and_retried_builds_discard_matching_pending_refresh_entries
+    source = Build.new(id: 'failed-source', command_line: 'candidate-one', argv: ['riscvu', 'candidate-one'],
+      pkgbase: 'candidate-one', log_path: File.join(LOG_DIR, 'failed-source.log'), status: 'failed').to_h
+    write_json(STATE_FILE, 'builds' => [source], 'refresh_pending' => %w[candidate-one candidate-two])
+    @manager = new_manager
+
+    response = post_request('/builds', 'command=candidate-one:nocheck', accept: 'application/json')
+    assert_equal 201, response.status
+    submitted = finished(JSON.parse(response.body).fetch('id'))
+    assert_equal 'candidate-one:nocheck', submitted.command_line
+    assert_equal ['candidate-two'], @manager.refresh_pending
+
+    restart
+    assert_equal ['candidate-two'], @manager.refresh_pending
+    assert_equal 303, refresh_request.status
+    assert_equal %w[candidate-one candidate-two], @manager.refresh_pending.sort
+    assert_equal 303, post_request('/builds/failed-source/retry').status
+    retried = @manager.all_builds.find do |build|
+      build.command_line == 'candidate-one' && build.id != 'failed-source'
+    end
+    refute_nil retried
+    finished(retried.id)
+    assert_equal ['candidate-two'], @manager.refresh_pending
+
+    restart
+    assert_equal ['candidate-two'], @manager.refresh_pending
   end
 
   def test_empty_or_stale_refresh_selection_does_not_sync_databases
@@ -1242,6 +1272,9 @@ class BuildRestartTest < Minitest::Test
     finished(old_dependency.id)
     source = @manager.enqueue('prompt-deferred:nocheck', target_builder: 'pinned-host', environment: {'KEEPCHROOT' => '1', 'SWITCHBRANCH' => '1'})
     wait_for { @manager.find(source.id).status == 'waiting_upload' }
+    File.write(REFRESH_COMMAND, "#!/usr/bin/env ruby\nputs 'prompt-deferred'\n")
+    assert_equal 303, refresh_request.status
+    assert_equal ['prompt-deferred'], @manager.refresh_pending
 
     response = post_request("/builds/#{source.id}/defer", 'wait_for=wait-dependency')
     assert_equal 303, response.status
@@ -1249,6 +1282,7 @@ class BuildRestartTest < Minitest::Test
     retry_id = pending.fetch('build').fetch('id')
     wait_for { @manager.find(source.id).nil? }
     refute File.exist?(source.log_path)
+    assert_empty @manager.refresh_pending
     assert_equal 'wait-dependency', pending['wait_for']
     assert_equal 0, @service.starts[retry_id]
 
@@ -1539,6 +1573,14 @@ class BuildRestartTest < Minitest::Test
       [build.id, [build.log_path, File.join(WORKER_DIR, build.id)]]
     end
     assert source_files.values.flatten.all? { |path| File.exist?(path) }
+    File.write(REFRESH_COMMAND, <<~'RUBY')
+      #!/usr/bin/env ruby
+      puts 'unrelated-pending'
+      puts 'wait-recover-one'
+      puts 'wait-recover-two'
+    RUBY
+    assert_equal 303, refresh_request.status
+    assert_equal %w[unrelated-pending wait-recover-one wait-recover-two], @manager.refresh_pending
 
     @manager.shutdown
     @service.cleanup
@@ -1553,6 +1595,7 @@ class BuildRestartTest < Minitest::Test
 
     assert sources.all? { |build| @manager.find(build.id).nil? }
     assert source_files.values.flatten.none? { |path| File.exist?(path) }
+    assert_equal ['unrelated-pending'], @manager.refresh_pending
     retries = @manager.all_builds
     assert_equal sources.map(&:command_line).sort, retries.map(&:command_line).sort
     assert_equal ['builder@builder-one', 'builder@builder-two'], retries.map(&:target_builder).sort

@@ -922,6 +922,7 @@ class BuildManager
 
       build = new_build(source.command_line, target_builder: source.target_builder, environment: source.environment)
       @deferred_retries << {'build' => build.to_h, 'source_id' => id, 'wait_for' => wait_for, 'ready' => false}
+      @refresh_pending.delete(build.pkgbase)
       # Save the retry before skipping; the monitor can resend a skip after a crash.
       persist_locked
       save_upload_decision(source, 'skip')
@@ -1293,6 +1294,7 @@ class BuildManager
     clear_builder_cache(build.pkgbase) if new_builder
     prepare_worker(build, new_builder: new_builder)
     @builds[build.id] = build
+    @refresh_pending.delete(build.pkgbase)
   end
 
   def check_duplicate_locked(pkgbase, ignore_active_id: nil)
@@ -1485,6 +1487,7 @@ class BuildManager
       build = Build.from_h(entry['build'])
       prepare_worker(build)
       @builds[build.id] = build
+      @refresh_pending.delete(build.pkgbase)
       @deferred_retries.delete(entry)
       launches << build
       changed = true
@@ -1565,6 +1568,7 @@ class BuildManager
             environment: source.fetch('environment', {}).merge('SWITCHBRANCH' => '1'))
           prepare_worker(build)
           @builds[build.id] = build
+          @refresh_pending.delete(build.pkgbase)
           session.rebuild_id = build.id
           session.note = nil
           launches << build
