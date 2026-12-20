@@ -35,9 +35,32 @@ fi
 
 [[ -d "$_pkgbase" ]] || pkgctl repo clone "$_pkgbase"
 
-pushd $_pkgbase/
+pushd "$_pkgbase/"
 
-git pull --ff-only || :
+if [[ ! -e .git || $(git branch --show-current) != main || -n $(git ls-files -u) ]]; then
+  echo "Expected $_pkgbase on main without unresolved conflicts." >&2
+  exit 2
+fi
+
+git fetch origin main
+_head=$(git rev-parse origin/main)
+if [[ $(git rev-parse HEAD) != "$_head" ]]; then
+  if ! git merge-base --is-ancestor HEAD "$_head"; then
+    echo "Local commits in $_pkgbase, refusing to release them." >&2
+    exit 2
+  fi
+
+  _dirty=$(git status --porcelain --untracked-files=no)
+  if [[ -n $_dirty ]]; then
+    git stash push -m "bumppkg $_pkgbase"
+  fi
+  _status=0
+  git merge --ff-only --no-overwrite-ignore "$_head" || _status=2
+  if [[ -n $_dirty ]]; then
+    git stash pop --index || exit 2
+  fi
+  (( _status == 0 )) || exit 2
+fi
 
 _pkgname=$(. PKGBUILD; echo $pkgname)
 for _repo in core extra multilib; do
@@ -143,14 +166,19 @@ else
   echo "Skipping updpkgsums: no source in PKGBUILD."
 fi
 
-git --no-pager diff
+git --no-pager diff HEAD
 
 if [[ "$_build" -eq 1 ]]; then
   _buildserver=$(felixbuild-server-select)
 
-  SYNCBACKPKGBUILD=1 felixbuild $_buildserver pkgctl build $_suffix $_rebuild
+  SYNCBACKPKGBUILD=1 felixbuild "$_buildserver" pkgctl build $_suffix $_rebuild
 
-  # BUILDHOST=$_buildserver PKGBASE=$_pkgbase felix-rsync-wrapper pkgctl release $_suffix -m "$_msg"
+  git fetch origin main
+  if [[ $(git rev-parse origin/main) != "$_head" ]]; then
+    echo "Upstream changed during build of $_pkgbase, rebuild required." >&2
+    exit 1
+  fi
+
   pkgctl release $_suffix -m "$_msg"
 
   while ! db-update; do

@@ -18,7 +18,8 @@ ARCH=$(source PKGBUILD; echo "${arch[@]}")
 msg "Checking for remote environment..."
 ssh $BUILDHOST "mkdir -p packages; test -e .makepkg.conf" || exit 1
 msg "Syncing package to remote host..."
-rsync -avzzP ./ $BUILDHOST:packages/$PKGNAME/ --exclude=*.src.tar* --exclude=*.pkg.tar* --exclude=src/ --exclude=pkg/ --exclude=.git/ || exit 1
+# A retry can have the same size and mtime as the remotely bumped PKGBUILD.
+rsync -avzzP --checksum ./ $BUILDHOST:packages/$PKGNAME/ --exclude=*.src.tar* --exclude=*.pkg.tar* --exclude=src/ --exclude=pkg/ --exclude=.git/ || exit 1
 
 # === Handle validpgpkeys ===
 if [[ -n "$(. PKGBUILD; echo $validpgpkeys)" && ! "$CMD" == *"--skippgpcheck"* ]]; then

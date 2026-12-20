@@ -121,7 +121,9 @@ async def main():
             logger.debug(f"Starting rebuild of {pkg}")
             retry_count = 0
             while ret := await run(args.command, args.comment[0], pkg):
-                if int(args.retry) and retry_count < int(args.retry):
+                # A conflict or partial release needs inspection before another build.
+                manual = ret == 2 and args.command.rsplit("/", 1)[-1] == "rebuild-one"
+                if not manual and retry_count < int(args.retry):
                     logger.error(f"Failed rebuild of {pkg}! (ret: {ret}) retry: {retry_count}")
                     retry_count += 1
                 else:
