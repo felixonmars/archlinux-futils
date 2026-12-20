@@ -1,6 +1,8 @@
 #!/bin/bash
 set -e
 
+export DEVTOOLS_COLOR=always
+
 _repo=$1
 
 case $_repo in
@@ -20,17 +22,25 @@ esac
 
 _pkgbase=$1
 _pkgver=$2
-_pkgrel=$3
-_msg="$4"
-
 _build=1
+_buildargs=()
 
-if [[ -z "$_pkgrel" ]]; then
-  _pkgrel=1
-fi
-
-if [[ "$_pkgrel" == "0" ]]; then
-  _build=0
+if [[ $_pkgver == rebuild ]]; then
+  _msg=$3
+  if [[ ${BUMP_PKGREL:-1} == 1 ]]; then
+    _buildargs+=(--rebuild)
+  fi
+  if [[ $_pkgbase == *:nocheck ]]; then
+    _pkgbase=${_pkgbase%:nocheck}
+    _buildargs+=(--nocheck)
+    _msg+=" (rebuild pass 1, specified --nocheck)"
+  fi
+else
+  _pkgrel=${3:-1}
+  _msg=$4
+  if [[ $_pkgrel == 0 ]]; then
+    _build=0
+  fi
 fi
 
 [[ -d "$_pkgbase" ]] || pkgctl repo clone "$_pkgbase"
@@ -80,13 +90,8 @@ if [[ -z "$_target" ]]; then
   exit 1
 fi
 
-_oldpkgver=$(. PKGBUILD; echo $pkgver)
-
-if [[ "$_pkgver" == "rebuild" ]]; then
-  _rebuild="--rebuild"
-  _msg="$3"
-
-else
+if [[ $_pkgver != rebuild ]]; then
+  _oldpkgver=$(. PKGBUILD; echo $pkgver)
 
   if [[ "$_pkgver" != "head" ]]; then
     setconf PKGBUILD pkgver $_pkgver
@@ -135,18 +140,33 @@ else
       done
     fi
   fi
+
+  # Rebuilds keep the original checksums, including their algorithm.
+  grep -E "^sha256sums=|^sha512sums=|^b2sums=" PKGBUILD >/dev/null || \
+    sed -e 's|^sha1sums=|sha256sums=|' \
+        -e 's|^md5sums=|sha256sums=|' \
+        -i PKGBUILD
 fi
 
 # Autofixes
-grep -E "^sha256sums=|^sha512sums=|^b2sums=" PKGBUILD >/dev/null || \
-  sed -e 's|^sha1sums=|sha256sums=|' \
-      -e 's|^md5sums=|sha256sums=|' \
-      -i PKGBUILD
 sed -e 's|http://github.com/|https://github.com/|' \
     -e "s|arch=('i686' 'x86_64')|arch=('x86_64')|" \
     -e "s|arch=(\"i686\" \"x86_64\")|arch=('x86_64')|" \
     -i PKGBUILD
-  
+
+if grep -q 'runhaskell Setup' PKGBUILD; then
+  sed -e 's|runhaskell Setup build$|& $MAKEFLAGS|' \
+      -e 's|runhaskell Setup test$|& --show-details=direct|' \
+      -e 's|--docdir="/usr/share/doc/${pkgbase}"|--docdir="/usr/share/doc/${pkgname}"|' \
+      -e 's| --ghc-option=-fllvm||' \
+      -e 's|--enable-shared --enable-executable-dynamic|--enable-shared --enable-debug-info --enable-executable-dynamic|' \
+      -i PKGBUILD
+
+  if ! grep -q -- '--datasubdir=' PKGBUILD; then
+    sed -Ei 's@(--docdir="?/usr/share/doc/(\$\{?pkgname\}?)"?)(\s|$)@\1 --datasubdir=\2\3@' PKGBUILD
+  fi
+fi
+
 if [[ "$_pkgver" == "HEAD" ]]; then
   if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     env EUID=1000 makepkg -o
@@ -155,7 +175,9 @@ if [[ "$_pkgver" == "HEAD" ]]; then
   fi
 fi
 
-if grep -q '^source=' PKGBUILD; then
+if [[ $_pkgver == rebuild ]]; then
+  echo "Skipping updpkgsums for rebuild."
+elif grep -q '^source=' PKGBUILD; then
   # root workaround
   if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     env EUID=1000 updpkgsums
@@ -171,7 +193,7 @@ git --no-pager diff HEAD
 if [[ "$_build" -eq 1 ]]; then
   _buildserver=$(felixbuild-server-select)
 
-  SYNCBACKPKGBUILD=1 felixbuild "$_buildserver" pkgctl build $_suffix $_rebuild
+  SYNCBACKPKGBUILD=1 felixbuild "$_buildserver" pkgctl build $_suffix "${_buildargs[@]}"
 
   git fetch origin main
   if [[ $(git rev-parse origin/main) != "$_head" ]]; then
@@ -179,7 +201,8 @@ if [[ "$_build" -eq 1 ]]; then
     exit 1
   fi
 
-  pkgctl release $_suffix -m "$_msg"
+  # A failed release may already have committed locally. Stop dorebuild retries.
+  pkgctl release $_suffix -m "$_msg" || exit 2
 
   while ! db-update; do
     echo "db-update failed, retrying after 5s..."

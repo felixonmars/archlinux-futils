@@ -1,0 +1,11 @@
+#!/bin/bash
+set -e
+
+case ${STAGING:-staging} in
+    staging) repo=(s) ;;
+    testing) repo=(t) ;;
+    stable)  repo=() ;;
+    *) echo "Unknown STAGING: $STAGING" >&2; exit 1 ;;
+esac
+
+exec bumppkg "${repo[@]}" "$2" rebuild "$1"
