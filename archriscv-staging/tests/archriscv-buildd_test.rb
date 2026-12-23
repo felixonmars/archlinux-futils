@@ -102,6 +102,7 @@ class BuildDashboardTest < Minitest::Test
   def setup
     @builds = []
     @manager = Struct.new(:all_builds, :refresh_pending, :deferred_retries, :overlay_branches, :codex_sessions, :refresh_queue).new(@builds, [], [], {}, [])
+    @manager.define_singleton_method(:overlay_branch_ref_updated_at) { |pkgbase| self[:overlay_branches][pkgbase] }
     @auth = GitHubAuth.new(editors: 'tester')
     @app = WebApp.new(@manager, auth: @auth)
   end
@@ -149,22 +150,28 @@ class BuildDashboardTest < Minitest::Test
   end
 
   def test_pushable_latest_entries_are_pinned_before_pagination_and_branch_checks_are_batched
-    add_build('older', status: 'succeeded').environment = {'SWITCHBRANCH' => '1'}
-    add_build('push-first', command_line: 'example:nocheck', pkgbase: nil, status: 'succeeded').environment = {'SWITCHBRANCH' => '1'}
-    add_build('push-second', command_line: 'other', status: 'succeeded').environment = {'SWITCHBRANCH' => '1'}
-    add_build('missing-branch', command_line: 'missing', status: 'succeeded').environment = {'SWITCHBRANCH' => '1'}
+    older = add_build('older', status: 'succeeded')
+    older.environment = {'SWITCHBRANCH' => '1'}
+    push_first = add_build('push-first', command_line: 'example:nocheck', pkgbase: nil, status: 'succeeded')
+    push_first.environment = {'SWITCHBRANCH' => '1'}
+    push_second = add_build('push-second', command_line: 'other', status: 'succeeded')
+    push_second.environment = {'SWITCHBRANCH' => '1'}
+    mismatched = add_build('mismatched-branch', command_line: 'missing', status: 'succeeded')
+    mismatched.environment = {'SWITCHBRANCH' => '1'}
     add_build('not-opted-in', command_line: 'disabled', status: 'succeeded')
     RECENT_PAGE_SIZE.times { |index| add_build("filler-#{index}", command_line: 'filler') }
     checks = 0
-    branches = {'example' => true, 'other' => true, 'disabled' => true}
+    branches = {'example' => push_first.started_at.to_i - 1, 'other' => push_second.started_at.to_i - 1,
+                'disabled' => 0, 'missing' => mismatched.started_at.to_i + 1}
     @manager.define_singleton_method(:overlay_branches) { checks += 1; branches }
+    @manager.define_singleton_method(:overlay_branch_ref_updated_at) { |pkgbase| branches[pkgbase] }
 
     html = dashboard(editor: true)
     assert_equal 1, checks
     assert_equal %w[push-second push-first] + (RECENT_PAGE_SIZE - 1).downto(2).map { |i| "filler-#{i}" }, card_ids(html)
     assert_equal 2, html.scan('>Push branch</button>').size
     html = dashboard('?page=2', editor: true)
-    assert_equal %w[filler-1 filler-0 not-opted-in missing-branch older], card_ids(html)
+    assert_equal %w[filler-1 filler-0 not-opted-in mismatched-branch older], card_ids(html)
     refute_includes html, '>Push branch</button>'
 
     branches.clear
@@ -173,12 +180,14 @@ class BuildDashboardTest < Minitest::Test
   end
 
   def test_search_and_active_builds_do_not_promote_stale_push_actions
-    add_build('older', status: 'succeeded').environment = {'SWITCHBRANCH' => '1'}
+    older = add_build('older', status: 'succeeded')
+    older.environment = {'SWITCHBRANCH' => '1'}
     add_build('newer', status: 'failed')
     pushable = add_build('pushable', command_line: 'other', status: 'succeeded')
     pushable.environment = {'SWITCHBRANCH' => '1'}
     add_build('ordinary', command_line: 'ordinary', status: 'succeeded')
-    @manager.overlay_branches = {'example' => true, 'other' => true}
+    @manager.overlay_branches = {'example' => older.started_at.to_i - 1,
+                                 'other' => pushable.started_at.to_i - 1}
 
     assert_equal %w[pushable ordinary older], card_ids(dashboard('?q=succeeded', editor: true))
     html = dashboard('?q=example', editor: true)
@@ -383,19 +392,32 @@ class BuildPushBranchTest < Minitest::Test
     File.write(File.join(OVERLAY_REPO, 'overlay.txt'), 'package changes')
     git('commit', '-am', 'Package overlay')
     @package_commit = git('rev-parse', 'example')
+    @package_committed_at = git('show', '-s', '--format=%ct', 'example').to_i
+    @package_updated_at = branch_ref_updated_at('example')
     build = Build.new(id: 'push-test', command_line: 'example:nocheck', argv: ['riscvu', 'example:nocheck'],
       pkgbase: 'example', log_path: File.join(TEST_ROOT, 'build.log'), status: 'succeeded',
-      environment: {'SWITCHBRANCH' => '1'})
+      started_at: Time.at(@package_updated_at + 1).utc, environment: {'SWITCHBRANCH' => '1'})
     write_json(STATE_FILE, 'builds' => [build.to_h])
     @manager = BuildManager.new(service: TestBuildService.new)
     @build = @manager.find(build.id)
   end
 
-  def git(*args)
-    output, status = Open3.capture2e('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+  def git(*args, env: {})
+    output, status = Open3.capture2e(env, 'git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
       '-c', 'commit.gpgsign=false', *args, chdir: OVERLAY_REPO)
     assert status.success?, "git #{args.join(' ')} failed: #{output}"
     output.strip
+  end
+
+  def branch_ref_updated_at(name)
+    output = git('reflog', 'show', '-1', '--date=unix', '--format=%gD', "refs/heads/#{name}")
+    match = output.match(/\Arefs\/heads\/#{Regexp.escape(name)}@\{(\d+)\}\z/)
+    assert match, "could not parse reflog selector from #{output.inspect}"
+    Integer(match[1], 10)
+  end
+
+  def git_date(time)
+    time.utc.strftime('%Y-%m-%dT%H:%M:%S %z')
   end
 
   def assert_pushed
@@ -406,6 +428,16 @@ class BuildPushBranchTest < Minitest::Test
   def assert_not_pushed
     assert_equal @package_commit, git('rev-parse', 'example')
     assert_empty git('ls-remote', 'origin', 'refs/heads/example')
+  end
+
+  def test_overlay_branch_lookups_include_commit_and_ref_update_times
+    assert_equal @package_committed_at, @manager.overlay_branch_committed_at('example')
+    assert_nil @manager.overlay_branch_committed_at('missing')
+    assert_equal @package_committed_at, @manager.overlay_branches['example']
+    assert_equal @package_updated_at, @manager.overlay_branch_ref_updated_at('example')
+    assert_nil @manager.overlay_branch_ref_updated_at('missing')
+    assert_equal @package_updated_at, @manager.overlay_branch_changed_at('example')
+    assert_nil @manager.overlay_branch_changed_at('missing')
   end
 
   def test_push_switches_the_package_branch_to_master_before_pushing_and_deleting_it
@@ -431,6 +463,64 @@ class BuildPushBranchTest < Minitest::Test
     refute @manager.overlay_branch_exists?('example')
     assert_equal ['master'], @manager.overlay_branches.keys
     assert_empty app.send(:push_branch_button, @build)
+  end
+
+  def test_push_branch_button_stays_hidden_when_an_old_commit_is_branched_after_build
+    app = WebApp.new(@manager)
+    app.instance_variable_set(:@read_only, false)
+    git('switch', 'master')
+    git('switch', '-c', 'old-source')
+    old_date = git_date(Time.utc(2020, 1, 1))
+    git('commit', '--allow-empty', '-m', 'Old source commit',
+      env: {'GIT_AUTHOR_DATE' => old_date, 'GIT_COMMITTER_DATE' => old_date})
+    old_commit = git('rev-parse', 'old-source')
+    git('switch', 'master')
+    git('branch', '-D', 'old-source')
+    git('branch', '-D', 'example')
+    new_ref_date = git_date(Time.at(@build.started_at.to_i + 60))
+    git('branch', 'example', old_commit, env: {'GIT_COMMITTER_DATE' => new_ref_date})
+
+    assert_operator @manager.overlay_branch_committed_at('example'), :<, @build.started_at.to_i
+    assert_operator @manager.overlay_branch_ref_updated_at('example'), :>, @build.started_at.to_i
+    assert_empty app.send(:push_branch_button, @build)
+    error = assert_raises(ArgumentError) { @manager.push_branch(@build.id) }
+    assert_includes error.message, 'overlay branch is missing or was updated after this build started'
+    assert_equal old_commit, git('rev-parse', 'example')
+    assert_empty git('ls-remote', 'origin', 'refs/heads/example')
+  end
+
+  def test_push_branch_button_stays_hidden_when_a_branch_changes_after_build
+    app = WebApp.new(@manager)
+    app.instance_variable_set(:@read_only, false)
+    assert_includes app.send(:push_branch_button, @build), '>Push branch</button>'
+
+    File.write(File.join(OVERLAY_REPO, 'overlay.txt'), 'later branch changes')
+    date = git_date(Time.at(@build.started_at.to_i + 60))
+    git('commit', '-am', 'Later branch changes',
+      env: {'GIT_AUTHOR_DATE' => date, 'GIT_COMMITTER_DATE' => date})
+    current_commit = git('rev-parse', 'example')
+    current_committed_at = @manager.overlay_branch_committed_at('example')
+    current_updated_at = @manager.overlay_branch_ref_updated_at('example')
+    refute_equal @package_commit, current_commit
+    assert_operator current_committed_at, :>, @build.started_at.to_i
+    assert_operator current_updated_at, :>, @build.started_at.to_i
+    assert_empty app.send(:push_branch_button, @build)
+    error = assert_raises(ArgumentError) { @manager.push_branch(@build.id) }
+    assert_includes error.message, 'overlay branch is missing or was updated after this build started'
+    assert_equal current_commit, git('rev-parse', 'example')
+    assert_empty git('ls-remote', 'origin', 'refs/heads/example')
+  end
+
+  def test_push_branch_button_falls_back_to_commit_time_when_reflog_is_missing
+    app = WebApp.new(@manager)
+    app.instance_variable_set(:@read_only, false)
+    git('reflog', 'expire', '--expire=now', '--all')
+
+    assert_nil @manager.overlay_branch_ref_updated_at('example')
+    assert_equal @package_committed_at, @manager.overlay_branch_changed_at('example')
+    assert_includes app.send(:push_branch_button, @build), 'push-branch'
+    assert_equal 'example', @manager.push_branch(@build.id)
+    assert_pushed
   end
 
   def test_push_leaves_an_unrelated_checkout_and_its_changes_untouched

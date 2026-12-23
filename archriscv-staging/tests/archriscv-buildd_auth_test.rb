@@ -30,11 +30,19 @@ class BuildAuthTest < Minitest::Test
     @auth = FakeGitHubAuth.new(client_id: 'client-id', client_secret: 'client-secret',
       public_url: 'https://buildd.example.com', editors: 'other,alloweduser')
     @build = Build.new(id: 'test', command_line: 'test', argv: ['test'], pkgbase: 'test',
-      log_path: '/nonexistent-buildd-auth-test.log', status: 'waiting_upload')
+      log_path: '/nonexistent-buildd-auth-test.log', status: 'waiting_upload', started_at: Time.now.utc)
     @manager = Struct.new(:all_builds, :refresh_pending, :deferred_retries, :calls, :codex_sessions, :refresh_queue).new([@build], [], [], [], [])
     @manager.define_singleton_method(:find) { |id| all_builds.find { |build| build.id == id } }
     @manager.define_singleton_method(:overlay_branch_exists?) { |pkgbase| all_builds.any? { |build| build.pkgbase == pkgbase } }
-    @manager.define_singleton_method(:overlay_branches) { all_builds.to_h { |build| [build.pkgbase, true] } }
+    @manager.define_singleton_method(:overlay_branch_ref_updated_at) do |pkgbase|
+      all_builds.find { |build| build.pkgbase == pkgbase }&.started_at&.to_i
+    end
+    @manager.define_singleton_method(:overlay_branch_changed_at) do |pkgbase|
+      all_builds.find { |build| build.pkgbase == pkgbase }&.started_at&.to_i
+    end
+    @manager.define_singleton_method(:overlay_branches) do
+      all_builds.to_h { |build| [build.pkgbase, build.started_at&.to_i] }
+    end
     @manager.define_singleton_method(:enqueue) do |command, **options|
       calls << [command, options]
       all_builds.first
@@ -199,15 +207,29 @@ class BuildAuthTest < Minitest::Test
     end
   end
 
-  def test_push_branch_button_checks_branch_existence_on_each_request
+  def test_push_branch_button_checks_the_branch_update_age_on_each_request
     @build.status = 'succeeded'
     @build.environment = {'SWITCHBRANCH' => '1'}
     branches = ['test']
-    @manager.define_singleton_method(:overlay_branch_exists?) { |pkgbase| branches.include?(pkgbase) }
-    @manager.define_singleton_method(:overlay_branches) { branches.to_h { |name| [name, true] } }
+    build = @build
+    updated_at = build.started_at.to_i
+    @manager.define_singleton_method(:overlay_branch_ref_updated_at) do |pkgbase|
+      updated_at if branches.include?(pkgbase)
+    end
+    @manager.define_singleton_method(:overlay_branch_changed_at) do |pkgbase|
+      updated_at if branches.include?(pkgbase)
+    end
+    @manager.define_singleton_method(:overlay_branches) do
+      branches.to_h { |name| [name, updated_at] }
+    end
     editor = login
     ['/', '/builds/test/log'].each do |path|
       assert_includes request('GET', path, cookie: editor).body, 'action="/builds/test/push-branch"'
+    end
+
+    updated_at += 1
+    ['/', '/builds/test/log'].each do |path|
+      refute_includes request('GET', path, cookie: editor).body, 'action="/builds/test/push-branch"'
     end
 
     branches.clear

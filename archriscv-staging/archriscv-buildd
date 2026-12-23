@@ -254,6 +254,11 @@ class Build
   def can_push_branch?
     status == 'succeeded' && environment['SWITCHBRANCH'] == '1'
   end
+
+  def overlay_branch_changed_before_start?(changed_at)
+    # A branch created or updated for another build after this success must not activate its push action.
+    !changed_at.nil? && started_at && changed_at <= started_at.to_i
+  end
 end
 
 def write_json(path, data)
@@ -937,10 +942,39 @@ class BuildManager
     false
   end
 
-  def overlay_branches
-    output, status = Open3.capture2e('git', 'for-each-ref', '--format=%(refname:strip=2)', 'refs/heads/', chdir: OVERLAY_REPO)
-    status.success? ? output.lines(chomp: true).to_h { |name| [name, true] } : {}
+  def overlay_branch_committed_at(pkgbase)
+    output, status = Open3.capture2e('git', 'show', '-s', '--format=%ct', "refs/heads/#{pkgbase}", chdir: OVERLAY_REPO)
+    status.success? ? Integer(output.strip, 10) : nil
+  rescue SystemCallError, ArgumentError
+    nil
+  end
+
+  def overlay_branch_ref_updated_at(pkgbase)
+    output, status = Open3.capture2e('git', 'reflog', 'show', '-1', '--date=unix', '--format=%gD',
+      "refs/heads/#{pkgbase}", chdir: OVERLAY_REPO)
+    return nil unless status.success?
+
+    match = output.strip.match(/\Arefs\/heads\/#{Regexp.escape(pkgbase)}@\{(\d+)\}\z/)
+    match && Integer(match[1], 10)
   rescue SystemCallError
+    nil
+  end
+
+  def overlay_branch_changed_at(pkgbase)
+    # Old branches may have expired reflogs, so fall back to the tip commit time.
+    overlay_branch_ref_updated_at(pkgbase) || overlay_branch_committed_at(pkgbase)
+  end
+
+  def overlay_branches
+    output, status = Open3.capture2e('git', 'for-each-ref', '--format=%(refname:strip=2)%09%(committerdate:unix)',
+      'refs/heads/', chdir: OVERLAY_REPO)
+    return {} unless status.success?
+
+    output.lines(chomp: true).to_h do |line|
+      name, timestamp = line.split("\t", 2)
+      [name, Integer(timestamp, 10)]
+    end
+  rescue SystemCallError, ArgumentError
     {}
   end
 
@@ -958,6 +992,10 @@ class BuildManager
           raise ArgumentError, 'invalid package overlay branch'
         end
         check_duplicate_locked(name)
+        changed_at = overlay_branch_changed_at(name)
+        unless build.overlay_branch_changed_before_start?(changed_at)
+          raise ArgumentError, 'overlay branch is missing or was updated after this build started'
+        end
         name
       end
 
@@ -2623,7 +2661,13 @@ class WebApp
     latest = build_history.last.key?(build.id) if latest.nil?
     return '' unless latest
     pkgbase = build.pkgbase || build.command_line.sub(/:nocheck\z/, '')
-    return '' unless branches ? branches.key?(pkgbase) : @manager.overlay_branch_exists?(pkgbase)
+    if branches
+      return '' unless branches.key?(pkgbase)
+      changed_at = @manager.overlay_branch_ref_updated_at(pkgbase) || branches[pkgbase]
+    else
+      changed_at = @manager.overlay_branch_changed_at(pkgbase)
+    end
+    return '' unless build.overlay_branch_changed_before_start?(changed_at)
 
     <<~HTML
       <form class="inline" action="#{h(dashboard_path("builds/#{build.id}/push-branch"))}" method="post">
