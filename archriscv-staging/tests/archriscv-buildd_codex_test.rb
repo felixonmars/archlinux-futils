@@ -393,10 +393,38 @@ class CodexIntegrationTest < Minitest::Test
     session = start_codex
     html = request('GET', "/codex/#{session.id}").body
     assert_includes html, 'data-dashboard-url="/buildd/" data-active="true"'
+    assert_includes html, %(action="/buildd/codex/#{session.id}/stop-rebuild")
+    assert_includes html, %(action="/buildd/codex/#{session.id}/stop")
+    assert_includes html, 'Default: rebuild with overlay branch on exit'
+    assert_includes html, 'Stop and rebuild without overlay branch'
+    assert_includes html, "Stop and don't rebuild"
+    refute_includes html, %(action="/buildd/codex/#{session.id}/rebuild")
+    refute_match(/<input[^>]*type="checkbox"/, html)
     response = request('POST', "/codex/#{session.id}/stop")
     assert_equal 303, response.status
     assert_equal '/buildd/', response['Location']
     assert_equal 'stopped', @manager.codex_sessions.first.status
+  end
+
+  def test_nondefault_exit_policy_can_restore_overlay_rebuild_without_a_noop_button
+    session = start_codex(rebuild: false)
+    html = request('GET', "/codex/#{session.id}").body
+    assert_includes html, 'On exit: no rebuild'
+    assert_includes html, 'Use overlay rebuild on exit'
+    assert_includes html, %(action="/buildd/codex/#{session.id}/rebuild")
+    refute_includes html, 'Default: rebuild with overlay branch on exit'
+
+    response = request('POST', "/codex/#{session.id}/rebuild", params: {'rebuild' => '1'})
+    assert_equal 303, response.status
+    assert_equal "/buildd/codex/#{session.id}", response['Location']
+    restored = @manager.codex_sessions.first
+    assert restored.rebuild
+    assert restored.rebuild_with_overlay?
+
+    html = request('GET', "/codex/#{session.id}").body
+    assert_includes html, 'Default: rebuild with overlay branch on exit'
+    refute_includes html, 'Use overlay rebuild on exit'
+    refute_includes html, %(action="/buildd/codex/#{session.id}/rebuild")
   end
 
   def test_exit_schedules_exactly_one_overlay_retry_and_survives_recovery
@@ -483,6 +511,75 @@ class CodexIntegrationTest < Minitest::Test
     assert_equal 'stopped', @manager.codex_sessions.first.status
     refute @manager.codex_sessions.first.rebuild
     assert_equal 1, @manager.all_builds.size
+  end
+
+  def test_stop_can_rebuild_without_overlay_once
+    session = start_codex
+    @manager.stop_codex(session.id, rebuild: true, rebuild_with_overlay: false)
+    stopped = @manager.codex_sessions.first
+    assert_equal 'stopped', stopped.status
+    assert stopped.rebuild
+    refute stopped.rebuild_with_overlay?
+
+    retry_id = wait_for { @manager.codex_sessions.first.rebuild_id }
+    retry_build = wait_for { build = @manager.find(retry_id); build if build.terminal? }
+    assert_equal '0', retry_build.environment['SWITCHBRANCH']
+
+    @manager.shutdown
+    @manager = BuildManager.new(service: @build_service, codex_service: @codex_service)
+    @manager.start
+    assert_equal retry_id, @manager.codex_sessions.first.rebuild_id
+    assert_equal 2, @manager.all_builds.size
+    assert_equal 1, @build_service.starts.count(retry_id)
+  end
+
+  def test_externally_stopped_legacy_session_does_not_rebuild_on_restart
+    source = failed_build
+    session = start_codex(source)
+    starts_before_restart = @build_service.starts.dup
+    @manager.shutdown
+    @codex_service.stop(session)
+    status_path = File.join(CODEX_TEST_ROOT, 'codex', session.id, 'status.json')
+    stopped = wait_for do
+      status = JSON.parse(File.read(status_path))
+      status if status['status'] == 'stopped'
+    end
+    assert_equal 143, stopped['exit_status']
+
+    state = JSON.parse(File.read(STATE_FILE))
+    entry = state.fetch('codex_sessions').find { |saved| saved['id'] == session.id }
+    entry.delete('stop_requested')
+    entry.delete('rebuild_with_overlay')
+    File.write(STATE_FILE, JSON.generate(state))
+
+    @manager = BuildManager.new(service: @build_service, codex_service: @codex_service)
+    @manager.start
+    loaded = @manager.codex_sessions.first
+    assert_equal 'stopped', loaded.status
+    assert loaded.rebuild
+    refute loaded.stop_requested
+    refute loaded.pending_rebuild?
+    assert_nil loaded.rebuild_id
+    assert_equal [source.id], @manager.all_builds.map(&:id)
+    assert_equal starts_before_restart, @build_service.starts
+  end
+
+  def test_legacy_saved_session_defaults_to_overlay_rebuild
+    session = start_codex
+    @manager.shutdown
+    state = JSON.parse(File.read(STATE_FILE))
+    entry = state.fetch('codex_sessions').find { |saved| saved['id'] == session.id }
+    entry.delete('rebuild_with_overlay')
+    File.write(STATE_FILE, JSON.generate(state))
+
+    @manager = BuildManager.new(service: @build_service, codex_service: @codex_service)
+    @manager.start
+    loaded = @manager.codex_sessions.first
+    assert loaded.rebuild_with_overlay?
+    refute loaded.stop_requested
+    input(session, '/exit')
+    retry_id = wait_for { @manager.codex_sessions.first.rebuild_id }
+    assert_equal '1', @manager.find(retry_id).environment['SWITCHBRANCH']
   end
 
   def test_start_failure_and_abrupt_worker_loss_do_not_rebuild
@@ -587,7 +684,7 @@ class CodexIntegrationTest < Minitest::Test
       assert_equal 403, request('GET', url, editor: false).status, url
       assert_equal 403, request('HEAD', url, editor: false).status, url
     end
-    %w[input rebuild stop].each do |action|
+    %w[input rebuild stop-rebuild stop].each do |action|
       url = "/codex/#{session.id}/#{action}"
       assert_equal 403, request('POST', url, csrf: false).status, url
       assert_equal 403, request('POST', url, editor: false).status, url
@@ -599,6 +696,15 @@ class CodexIntegrationTest < Minitest::Test
     assert_equal 400, request('GET', "/codex/#{session.id}/output?offset=-1").status
     assert_equal 303, request('POST', "/codex/#{session.id}/rebuild", params: {'rebuild' => '1'}).status
     assert @manager.codex_sessions.first.rebuild
+    response = request('POST', "/codex/#{session.id}/stop-rebuild")
+    assert_equal 303, response.status
+    assert_equal '/buildd/', response['Location']
+    stopped = @manager.codex_sessions.first
+    assert_equal 'stopped', stopped.status
+    assert stopped.rebuild
+    refute stopped.rebuild_with_overlay?
+    retry_build = @manager.find(stopped.rebuild_id)
+    assert_equal '0', retry_build.environment['SWITCHBRANCH']
   end
 
   def test_input_validation_and_systemd_unit_contract

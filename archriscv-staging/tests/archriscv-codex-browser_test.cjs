@@ -56,12 +56,26 @@ const {gunzipSync} = require('node:zlib');
     directory = ARGV.fetch(1)
     id = 'a' * 24
     manager = BuildManager.allocate
+    write_state = ->(changes) do
+      target = File.join(directory, 'fixture.json')
+      state = JSON.parse(File.read(target)).merge(changes)
+      File.write("#{target}.new", JSON.generate(state))
+      File.rename("#{target}.new", target)
+    end
     manager.define_singleton_method(:codex_sessions) do
       state = JSON.parse(File.read(File.join(directory, 'fixture.json')))
       entry = CodexSession.new(id: id, build_id: 'fixture', pkgbase: 'fixture', status: state.fetch('status'),
-        rebuild: false, exit_status: state['status'] == 'running' ? nil : 0)
+        rebuild: state.fetch('rebuild', true), rebuild_with_overlay: state.fetch('rebuild_with_overlay', true),
+        stop_requested: state.fetch('stop_requested', false), exit_status: state['status'] == 'running' ? nil : 0)
       entry.activity = state['activity']
       [entry]
+    end
+    manager.define_singleton_method(:set_codex_rebuild) do |_id, rebuild:, rebuild_with_overlay: true|
+      write_state.call('rebuild' => rebuild, 'rebuild_with_overlay' => rebuild_with_overlay)
+    end
+    manager.define_singleton_method(:stop_codex) do |_id, rebuild: false, rebuild_with_overlay: true|
+      write_state.call('status' => 'stopped', 'rebuild' => rebuild,
+        'rebuild_with_overlay' => rebuild_with_overlay, 'stop_requested' => true)
     end
     manager.define_singleton_method(:codex_input) do |_id, message|
       target = File.join(directory, 'codex', id)
@@ -113,6 +127,52 @@ const {gunzipSync} = require('node:zlib');
       await page.waitForFunction(() => document.querySelector('#codex-terminal')?.getAttribute('aria-busy') === 'false');
       assert.equal(await page.locator('#codex-error').textContent(), '');
     }
+    const policyLabels = {
+      default: 'Default: rebuild with overlay branch on exit',
+      noRebuild: 'On exit: no rebuild'
+    };
+    const stopActionLabels = [
+      'Stop and rebuild without overlay branch',
+      "Stop and don't rebuild"
+    ];
+    async function verifyCodexActions(label, expectedPolicy, expectedButtons) {
+      assert.equal((await page.locator('.codex-policy-tag').textContent()).trim(), expectedPolicy, label);
+      const buttons = page.locator('.codex-actions button');
+      assert.deepEqual(await buttons.allTextContents(), expectedButtons, label);
+      assert.equal(await page.locator('.codex-actions button:enabled').count(), expectedButtons.length, label);
+      assert.equal(await page.locator('.codex-actions form[action$="/rebuild"]').count(),
+        expectedButtons.includes('Use overlay rebuild on exit') ? 1 : 0, label);
+      assert.equal(await page.locator('.codex-page input[type="checkbox"]').count(), 0, label);
+      const layout = await page.evaluate(() => {
+        const actions = document.querySelector('.codex-actions');
+        const controls = [...actions.querySelectorAll('button, .codex-policy-tag')];
+        const actionRect = actions.getBoundingClientRect();
+        const rects = controls.map(control => control.getBoundingClientRect());
+        const overlaps = rects.some((left, index) => rects.slice(index + 1).some(right =>
+          left.left < right.right - 1 && right.left < left.right - 1 &&
+          left.top < right.bottom - 1 && right.top < left.bottom - 1));
+        const terminal = document.querySelector('#codex-terminal').getBoundingClientRect();
+        return {
+          inDetails: Boolean(actions.closest('details')),
+          visible: rects.every(rect => rect.width > 0 && rect.height > 0),
+          contained: rects.every(rect => rect.left >= actionRect.left - 1 && rect.right <= actionRect.right + 1),
+          textFits: controls.every(control => control.scrollWidth <= control.clientWidth + 2 &&
+            control.scrollHeight <= control.clientHeight + 2),
+          overlaps,
+          horizontalOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+          clearOfTerminal: Math.max(...rects.map(rect => rect.bottom)) <= terminal.top + 1,
+          terminalHeight: terminal.height
+        };
+      });
+      assert.equal(layout.inDetails, false, `${label}: actions must be visible outside Options`);
+      assert.equal(layout.visible, true, `${label}: actions must be visible`);
+      assert.equal(layout.contained, true, `${label}: actions must remain inside their row`);
+      assert.equal(layout.textFits, true, `${label}: action labels must not clip`);
+      assert.equal(layout.overlaps, false, `${label}: actions must not overlap`);
+      assert.equal(layout.horizontalOverflow, false, `${label}: page must not overflow horizontally`);
+      assert.equal(layout.clearOfTerminal, true, `${label}: actions must not cover the terminal`);
+      assert.ok(layout.terminalHeight >= 240, `${label}: terminal must remain usable (${layout.terminalHeight}px)`);
+    }
     // Build the reference from original bytes at resize boundaries, independently
     // of the server's chunking/coalescing and the browser's streamed NDJSON parser.
     async function compare() {
@@ -161,6 +221,9 @@ const {gunzipSync} = require('node:zlib');
     let started = performance.now();
     await page.goto(url);
     await ready();
+    assert.equal((await page.locator('.codex-policy-tag').textContent()).trim(), policyLabels.default);
+    assert.equal(await page.locator('.codex-actions button:disabled').count(), stopActionLabels.length);
+    assert.equal(await page.locator('.codex-actions form[action$="/rebuild"]').count(), 0);
     const touchPolicy = await page.evaluate(() => {
       const terminal = document.querySelector('#codex-terminal');
       const viewport = terminal.querySelector('.xterm-viewport');
@@ -208,6 +271,7 @@ const {gunzipSync} = require('node:zlib');
     await ready();
     await page.waitForFunction(() => window.testTerminal.cols !== 87);
     await compare();
+    await verifyCodexActions('desktop', policyLabels.default, stopActionLabels);
     assert.equal(fs.existsSync(path.join(directory, 'input')), false, 'recorded cursor queries must not be sent back to Codex');
     output('m\x1b8continued\x1b[0m\r\n');
     output(Buffer.from([0xe4, 0xb8]));
@@ -247,6 +311,10 @@ const {gunzipSync} = require('node:zlib');
       const button = document.querySelector('#codex-ctrl-d');
       return button.getClientRects().length > 0 && !button.disabled;
     });
+    await verifyCodexActions('390px mobile', policyLabels.default, stopActionLabels);
+    await page.setViewportSize({width: 320, height: 720});
+    await verifyCodexActions('320px mobile', policyLabels.default, stopActionLabels);
+    await page.setViewportSize({width: 390, height: 844});
     fs.rmSync(path.join(directory, 'input'), {force: true});
     await page.locator('#codex-ctrl-d').click();
     await page.waitForTimeout(150);
@@ -334,8 +402,56 @@ const {gunzipSync} = require('node:zlib');
       await cdp.detach();
       await compare();
     }
+    setState({status: 'running', activity: 'working', rebuild: true, rebuild_with_overlay: true, stop_requested: false});
+    await page.goto(url);
+    await ready();
+    await verifyCodexActions('default action policy', policyLabels.default, stopActionLabels);
+    const isAction = (request, action) => request.method() === 'POST' &&
+      new URL(request.url()).pathname === `/buildd/codex/${id}/${action}`;
+    const dialogMessages = [];
+
+    setState({status: 'running', activity: 'working', rebuild: false});
+    await page.reload();
+    await ready();
+    await verifyCodexActions('restore action', policyLabels.noRebuild,
+      ['Use overlay rebuild on exit', ...stopActionLabels]);
+    await page.setViewportSize({width: 390, height: 844});
+    await verifyCodexActions('restore action 390px', policyLabels.noRebuild,
+      ['Use overlay rebuild on exit', ...stopActionLabels]);
+    await page.setViewportSize({width: 320, height: 720});
+    await verifyCodexActions('restore action 320px', policyLabels.noRebuild,
+      ['Use overlay rebuild on exit', ...stopActionLabels]);
+    await page.setViewportSize({width: 1280, height: 1000});
+    let actionRequest = page.waitForRequest(request => isAction(request, 'rebuild'));
+    await page.getByRole('button', {name: 'Use overlay rebuild on exit', exact: true}).click();
+    await actionRequest;
+    await ready();
+    await verifyCodexActions('restored default', policyLabels.default, stopActionLabels);
+
+    page.once('dialog', dialog => {
+      dialogMessages.push(dialog.message());
+      dialog.accept();
+    });
+    actionRequest = page.waitForRequest(request => isAction(request, 'stop-rebuild'));
+    await page.getByRole('button', {name: stopActionLabels[0], exact: true}).click();
+    await actionRequest;
+    await page.waitForURL('**/buildd/');
+    assert.equal(dialogMessages.pop(), 'Stop Codex and rebuild without the overlay branch?');
+    setState({status: 'running', activity: 'working', rebuild: true, rebuild_with_overlay: true, stop_requested: false});
+    await page.goto(url);
+    await ready();
+
+    page.once('dialog', dialog => {
+      dialogMessages.push(dialog.message());
+      dialog.accept();
+    });
+    actionRequest = page.waitForRequest(request => isAction(request, 'stop'));
+    await page.getByRole('button', {name: stopActionLabels[1], exact: true}).click();
+    await actionRequest;
+    await page.waitForURL('**/buildd/');
+    assert.equal(dialogMessages.pop(), 'Stop Codex without scheduling a rebuild?');
     assert.deepEqual(errors, []);
-    console.log('Chromium: replay, historical geometry, colors, cursor, saved cursor/margins, split UTF-8/CSI/OSC, scrollback, input, reconnect, labels, exit races, legacy output, and HTTP/auth failures passed.');
+    console.log('Chromium: replay, historical geometry, colors, cursor, saved cursor/margins, split UTF-8/CSI/OSC, scrollback, input, reconnect, direct actions, labels, exit races, legacy output, and HTTP/auth failures passed.');
   } finally {
     await browser?.close();
     const exited = new Promise(resolve => server.once('exit', resolve));

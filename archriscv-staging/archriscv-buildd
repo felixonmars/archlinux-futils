@@ -505,12 +505,15 @@ class BuildWorker
 end
 
 class CodexSession < Struct.new(:id, :build_id, :pkgbase, :unit_name, :status, :rebuild,
-                               :build, :rebuild_id, :created_at, :finished_at, :exit_status,
-                               :note, keyword_init: true)
+                               :rebuild_with_overlay, :stop_requested, :build, :rebuild_id,
+                               :created_at, :finished_at, :exit_status, :note, keyword_init: true)
   attr_accessor :activity
 
   def self.from_h(hash)
-    new(**hash.transform_keys(&:to_sym))
+    attributes = hash.transform_keys(&:to_sym)
+    attributes[:rebuild_with_overlay] = true if attributes[:rebuild_with_overlay].nil?
+    attributes[:stop_requested] = false if attributes[:stop_requested].nil?
+    new(**attributes)
   end
 
   def to_h
@@ -519,6 +522,16 @@ class CodexSession < Struct.new(:id, :build_id, :pkgbase, :unit_name, :status, :
 
   def active?
     %w[queued running].include?(status)
+  end
+
+  def pending_rebuild?
+    return false unless rebuild && !rebuild_id
+
+    status == 'exited' || (status == 'stopped' && stop_requested)
+  end
+
+  def rebuild_with_overlay?
+    rebuild_with_overlay != false
   end
 end
 
@@ -1084,7 +1097,7 @@ class BuildManager
     sessions.each { |session| session.activity = codex_activity(session) if session.status == 'running' }
   end
 
-  def spawn_codex(id, rebuild: true)
+  def spawn_codex(id, rebuild: true, rebuild_with_overlay: true)
     @mutex.synchronize do
       refresh_workers_locked
       refresh_codex_locked
@@ -1096,7 +1109,8 @@ class BuildManager
       session_id = SecureRandom.hex(12)
       session = CodexSession.new(id: session_id, build_id: id, pkgbase: build.pkgbase,
         unit_name: "#{APP_NAME}-codex-#{session_id}.service", status: 'queued', rebuild: rebuild,
-        build: build.to_h, created_at: Time.now.utc.iso8601)
+        rebuild_with_overlay: rebuild_with_overlay, stop_requested: false, build: build.to_h,
+        created_at: Time.now.utc.iso8601)
       directory = codex_directory(session)
       FileUtils.mkdir_p(directory, mode: 0o700)
       environment = ENV.to_h.reject do |key, _|
@@ -1119,22 +1133,25 @@ class BuildManager
     raise ArgumentError, e.message
   end
 
-  def set_codex_rebuild(id, rebuild:)
+  def set_codex_rebuild(id, rebuild:, rebuild_with_overlay: true)
     @mutex.synchronize do
       session = @codex_sessions[id] || raise(ArgumentError, 'unknown Codex session')
       raise ArgumentError, 'Codex has already exited' unless session.active?
 
       session.rebuild = rebuild
+      session.rebuild_with_overlay = rebuild_with_overlay
       persist_locked
     end
   end
 
-  def stop_codex(id)
+  def stop_codex(id, rebuild: false, rebuild_with_overlay: true)
     session = @mutex.synchronize do
       current = @codex_sessions[id] || raise(ArgumentError, 'unknown Codex session')
       raise ArgumentError, 'Codex has already exited' unless current.active?
 
-      current.rebuild = false
+      current.rebuild = rebuild
+      current.rebuild_with_overlay = rebuild_with_overlay
+      current.stop_requested = true
       persist_locked
       current
     end
@@ -1590,20 +1607,26 @@ class BuildManager
           # Re-read after querying systemd; the worker may have just finished.
           result = JSON.parse(File.read(path)) if File.exist?(path)
           if result.empty? || %w[queued running].include?(result['status'])
-            result = {'status' => 'interrupted', 'finished_at' => Time.now.utc.iso8601,
-                      'note' => 'Codex worker exited without recording a result; rebuild was not scheduled'}
+            result = if session.stop_requested
+              {'status' => 'stopped', 'finished_at' => Time.now.utc.iso8601}
+            else
+              {'status' => 'interrupted', 'finished_at' => Time.now.utc.iso8601,
+               'note' => 'Codex worker exited without recording a result; rebuild was not scheduled'}
+            end
           end
         end
         %w[status finished_at exit_status note].each { |key| session[key] = result[key] if result.key?(key) }
       end
-      if session.status == 'exited' && session.rebuild && !session.rebuild_id
+      if session.pending_rebuild?
         source = session.build
         # Save the new build and its session link in one state update before
         # launching it, just as deferred retries do. Recovery cannot enqueue twice.
         begin
           check_duplicate_locked(session.pkgbase)
           build = new_build(source.fetch('command_line'), target_builder: source['target_builder'],
-            environment: source.fetch('environment', {}).merge('SWITCHBRANCH' => '1'))
+            environment: source.fetch('environment', {}).merge(
+              'SWITCHBRANCH' => session.rebuild_with_overlay? ? '1' : '0'
+            ))
           prepare_worker(build)
           @builds[build.id] = build
           @refresh_pending.delete(build.pkgbase)
@@ -2927,9 +2950,12 @@ class WebApp
           .codex-controls > summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
           .codex-options { position: absolute; right: 0; top: calc(100% + .5rem); z-index: 20; box-sizing: border-box; width: min(28rem, calc(100vw - 2.5rem)); max-height: calc(100dvh - 5rem); overflow: auto; padding: .85rem; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); box-shadow: 0 .3rem 1rem #17201830; font-size: .8rem; }
           .codex-options > * + * { margin-top: .75rem; }
-          .codex-options .checkbox { white-space: normal; }
           .codex-options .build-actions { margin-left: 0; }
           #codex-status { margin-top: .15rem; color: var(--muted); font-size: .75rem; }
+          .codex-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; min-width: 0; margin-top: .45rem; }
+          .codex-actions form { display: flex; min-width: 0; max-width: 100%; margin: 0; }
+          .codex-actions .button { box-sizing: border-box; height: auto; min-width: 0; min-height: 2rem; max-width: 100%; padding: .35rem .65rem; font-size: .75rem; line-height: 1.2; text-align: left; white-space: normal; }
+          .codex-actions .codex-policy-tag { display: flex; align-items: center; justify-content: flex-start; box-sizing: border-box; height: auto; min-width: 0; min-height: 2rem; max-width: 100%; padding: .35rem .65rem; font-size: .75rem; line-height: 1.2; text-align: left; white-space: normal; overflow-wrap: anywhere; }
           #codex-error, #codex-rebuild { font-size: .75rem; overflow-wrap: anywhere; }
           #codex-history { flex: none; margin: .2rem 0; color: var(--muted); }
           #codex-terminal { flex: 1; min-height: 8rem; padding: 6px; overflow: hidden; overscroll-behavior: contain; border-radius: 5px; background: #000; font-family: var(--bulma-family-code); }
@@ -3073,7 +3099,7 @@ class WebApp
 
       session = @manager.spawn_codex(match[1], rebuild: req.query['skip_rebuild'] != '1')
       redirect(res, '/')
-    elsif (match = req.path.match(%r{\A/codex/([a-f0-9]{24})(?:/(output|recording|frames|input|rebuild|stop))?\z}))
+    elsif (match = req.path.match(%r{\A/codex/([a-f0-9]{24})(?:/(output|recording|frames|input|rebuild|stop-rebuild|stop))?\z}))
       id, action = match.captures
       case [method, action]
       when ['GET', nil]
@@ -3146,8 +3172,12 @@ class WebApp
         res['Content-Type'] = 'application/json'
         res.body = '{"ok":true}'
       when ['POST', 'rebuild']
-        @manager.set_codex_rebuild(id, rebuild: req.query['rebuild'] == '1')
+        @manager.set_codex_rebuild(id, rebuild: req.query.fetch('rebuild', '1') == '1',
+          rebuild_with_overlay: req.query['overlay'] != '0')
         redirect(res, "/codex/#{id}")
+      when ['POST', 'stop-rebuild']
+        @manager.stop_codex(id, rebuild: true, rebuild_with_overlay: false)
+        redirect(res, '/')
       when ['POST', 'stop']
         @manager.stop_codex(id)
         redirect(res, '/')
@@ -3191,7 +3221,7 @@ class WebApp
 
   def codex_panel
     current, recent = codex_entries.partition do |entry|
-      entry.active? || (entry.status == 'exited' && entry.rebuild && !entry.rebuild_id)
+      entry.active? || entry.pending_rebuild?
     end
     recent = recent.first(10)
     return '' if current.empty? && recent.empty?
@@ -3239,7 +3269,7 @@ class WebApp
   end
 
   def codex_session_status(entry)
-    return 'rebuild_pending' if entry.status == 'exited' && entry.rebuild && !entry.rebuild_id
+    return 'rebuild_pending' if entry.pending_rebuild?
 
     entry.activity || entry.status
   end
@@ -3247,6 +3277,25 @@ class WebApp
   def show_codex(res, id)
     session = codex_entries.find { |entry| entry.id == id }
     return not_found(res) unless session
+
+    default_exit_policy = session.rebuild && session.rebuild_with_overlay?
+    exit_policy, exit_policy_class = if default_exit_policy
+      ['Default: rebuild with overlay branch on exit', 'is-success is-light']
+    elsif session.rebuild
+      ['On exit: rebuild without overlay branch', 'is-warning is-light']
+    else
+      ['On exit: no rebuild', 'is-light']
+    end
+    restore_form = if default_exit_policy
+                     ''
+                   else
+                     <<~HTML
+                       <form action="#{h(dashboard_path("codex/#{id}/rebuild"))}" method="post">
+                         <input type="hidden" name="rebuild" value="1">
+                         <button class="button is-primary" type="submit"#{' disabled' unless session.active?}>Use overlay rebuild on exit</button>
+                       </form>
+                     HTML
+                   end
 
     html(res, layout("Codex #{session.pkgbase}", <<~HTML))
       <div class="codex-page">
@@ -3258,19 +3307,22 @@ class WebApp
               <summary class="button is-light">Options</summary>
               <div class="codex-options">
                 <p>Closing this page leaves Codex running. Use /exit in the terminal when finished.</p>
-                <form class="inline" action="#{h(dashboard_path("codex/#{id}/rebuild"))}" method="post">
-                  <label class="checkbox"><input type="checkbox" name="rebuild" value="1"#{' checked' if session.rebuild}#{' disabled' unless session.active?}> Rebuild on exit with overlay branch</label>
-                  <button class="button is-small" type="submit"#{' disabled' unless session.active?}>Save</button>
-                </form>
-                <form class="inline" action="#{h(dashboard_path("codex/#{id}/stop"))}" method="post">
-                  <button class="button is-small is-danger" type="submit"#{' disabled' unless session.active?} onclick="return confirm('Stop Codex without scheduling a rebuild?')">Stop without rebuild</button>
-                </form>
                 <p><a href="#{h(dashboard_path("builds/#{session.build_id}/log"))}">Failed build log</a></p>
                 <div class="build-actions">#{account_controls}</div>
               </div>
             </details>
           </div>
           <p id="codex-status" role="status">#{h((session.activity || session.status).tr('_', ' '))}</p>
+          <div class="codex-actions" role="group" aria-label="Codex exit actions">
+            <span class="tag #{exit_policy_class} codex-policy-tag">#{h(exit_policy)}</span>
+            #{restore_form}
+            <form action="#{h(dashboard_path("codex/#{id}/stop-rebuild"))}" method="post">
+              <button class="button is-warning" type="submit"#{' disabled' unless session.active?} onclick="return confirm('Stop Codex and rebuild without the overlay branch?')">Stop and rebuild without overlay branch</button>
+            </form>
+            <form action="#{h(dashboard_path("codex/#{id}/stop"))}" method="post">
+              <button class="button is-danger" type="submit"#{' disabled' unless session.active?} onclick="return confirm('Stop Codex without scheduling a rebuild?')">Stop and don't rebuild</button>
+            </form>
+          </div>
           <p id="codex-error" role="alert" class="has-text-danger"></p>
           <a id="codex-rebuild"#{session.rebuild_id ? %( href="#{h(dashboard_path("builds/#{session.rebuild_id}/log"))}") : ' hidden'}>Open scheduled build</a>
         </section>
@@ -3811,7 +3863,7 @@ CODEX_TERMINAL_JS = <<~'JAVASCRIPT'
         await render(result);
         if (!requestedSize) await resize(true);
         done = !['queued', 'running'].includes(result.status) && !result.more &&
-          (result.status !== 'exited' || !result.rebuild || result.rebuild_id);
+          (!result.rebuild || result.rebuild_id || !['exited', 'stopped'].includes(result.status));
         if (result.more) delay = 0;
       });
       polling = false;
