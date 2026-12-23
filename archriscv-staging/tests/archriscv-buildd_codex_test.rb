@@ -135,6 +135,7 @@ class CodexIntegrationTest < Minitest::Test
     RUBY
     File.write(BUILD_COMMAND, <<~'RUBY')
       #!/usr/bin/env ruby
+      sleep 30 if ENV['NOUPLOAD'] == '1'
       puts "overlay=#{ENV['SWITCHBRANCH']} command=#{ARGV.first}"
       exit(ENV['SWITCHBRANCH'] == '1' ? 0 : 1)
     RUBY
@@ -167,6 +168,14 @@ class CodexIntegrationTest < Minitest::Test
   def failed_build(name = 'example', **options)
     build = @manager.enqueue(name, **options)
     wait_for { @manager.find(build.id).status == 'failed' }
+    @manager.find(build.id)
+  end
+
+  def interrupted_build(name = 'example')
+    build = @manager.enqueue(name, environment: {'NOUPLOAD' => '1'})
+    wait_for { @manager.find(build.id).status == 'running' }
+    Process.kill('TERM', @build_service.pids.fetch(build.id))
+    wait_for { @manager.find(build.id).status == 'interrupted' }
     @manager.find(build.id)
   end
 
@@ -534,6 +543,31 @@ class CodexIntegrationTest < Minitest::Test
     assert_includes terminal, 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.js'
     assert_equal 3, terminal.scan(%r{(?:src|href)="https://cdn\.jsdelivr\.net/[^>]+integrity="sha384-[^"]+" crossorigin="anonymous"}).size
     refute_includes terminal, '/codex-xterm.'
+  end
+
+  def test_latest_interrupted_build_supports_codex_actions
+    older = interrupted_build
+    latest = interrupted_build('example:nocheck')
+    assert_raises(ArgumentError) { @manager.spawn_codex(older.id) }
+
+    page = request('GET', '/').body
+    assert_includes page, "action=\"/buildd/builds/#{latest.id}/codex\""
+    refute_includes page, "action=\"/buildd/builds/#{older.id}/codex\""
+    assert_includes request('GET', "/builds/#{latest.id}/log").body, 'Spawn Codex'
+    refute_includes request('GET', "/builds/#{older.id}/log").body, 'Spawn Codex'
+    refute_includes request('GET', '/', editor: false).body, 'Spawn Codex'
+
+    session = start_codex(latest)
+    page = request('GET', '/').body
+    assert_includes page, 'Open Codex'
+    refute_includes page, 'Spawn Codex'
+    assert_includes request('GET', "/builds/#{latest.id}/log").body, 'Open Codex'
+    @manager.stop_codex(session.id)
+
+    recovered = @manager.enqueue('example', environment: {'SWITCHBRANCH' => '1'})
+    wait_for { @manager.find(recovered.id).status == 'succeeded' }
+    assert_raises(ArgumentError) { @manager.spawn_codex(latest.id) }
+    refute_includes request('GET', '/').body, 'Spawn Codex'
   end
 
   def test_spawn_redirects_to_dashboard_and_terminal_actions_require_editor_and_csrf

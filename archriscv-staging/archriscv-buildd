@@ -1051,8 +1051,8 @@ class BuildManager
       refresh_workers_locked
       refresh_codex_locked
       build = @builds[id] || raise(ArgumentError, 'unknown build')
-      unless build.status == 'failed' && build_history_for(@builds.values).last.key?(id)
-        raise ArgumentError, 'Codex can only start on the latest failed build for a package'
+      unless %w[failed interrupted].include?(build.status) && build_history_for(@builds.values).last.key?(id)
+        raise ArgumentError, 'Codex can only start on the latest failed or interrupted build for a package'
       end
       check_duplicate_locked(build.pkgbase)
       session_id = SecureRandom.hex(12)
@@ -3126,7 +3126,7 @@ class WebApp
   end
 
   def codex_button(build, latest: nil)
-    return '' if @read_only || build.status != 'failed'
+    return '' if @read_only || !%w[failed interrupted].include?(build.status)
 
     session = codex_entries.find { |entry| entry.build_id == build.id && entry.active? }
     if session
