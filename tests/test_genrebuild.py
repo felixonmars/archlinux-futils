@@ -107,8 +107,12 @@ class GenrebuildTest(unittest.TestCase):
 
     def test_pkgname_preserves_additional_dependencies_missing_from_database(self):
         self.add_package("split-lib", base="split-source")
-        self.assertEqual(self.run_genrebuild("--pkgname", "--dep", "split-lib:external", "split-lib"),
-                         ["external", "split-lib"])
+        for option in ("--dep", "--makedep", "--checkdep"):
+            with self.subTest(option=option):
+                self.assertEqual(
+                    self.run_genrebuild("--pkgname", option, "split-lib:external", "split-lib"),
+                    ["external", "split-lib"],
+                )
 
     def test_pkgname_falls_back_to_name_when_base_is_missing(self):
         self.add_package("standalone", base="")
@@ -142,8 +146,25 @@ class GenrebuildTest(unittest.TestCase):
     def test_additional_dependencies_use_bases(self):
         self.add_package("first-lib", base="a-source")
         self.add_package("second-lib", base="z-source")
-        self.assertEqual(self.run_genrebuild("--dep", "first-lib:second-lib", "first-lib", "second-lib"),
-                         ["z-source", "a-source"])
+        for option in ("--dep", "--makedep", "--checkdep"):
+            with self.subTest(option=option):
+                self.assertEqual(
+                    self.run_genrebuild(option, "first-lib:second-lib", "first-lib", "second-lib"),
+                    ["z-source", "a-source"],
+                )
+
+    def test_additional_make_and_check_dependencies_preserve_nocheck_bootstrap(self):
+        self.add_package("first-lib", base="first-source")
+        self.add_package("second-lib", base="second-source", depends=["first-lib"])
+        for option in ("--makedep", "--checkdep"):
+            with self.subTest(option=option):
+                self.assertEqual(
+                    self.run_genrebuild(
+                        option, "first-lib:second-lib", "first-lib", "second-lib",
+                    ),
+                    ["first-source:nocheck", "second-source",
+                     "first-source", "second-source"],
+                )
 
     def test_split_package_cycles_preserve_nocheck_bootstrap(self):
         self.add_package("first-lib", base="first-source", checkdepends=["second-lib"])

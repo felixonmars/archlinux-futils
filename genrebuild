@@ -50,6 +50,10 @@ parser.add_argument('--dbpath', nargs='?', default="/var/lib/pacman",
                                            help='Pacman sync db location. Default: /var/lib/pacman')
 parser.add_argument('--dep', nargs='?', default="",
                                         help='Additional dependencies to consider, as colon-separated pairs separated by comma. Example: foo:bar means foo depends on bar.')
+parser.add_argument('--makedep', nargs='?', default="",
+                                             help='Additional make dependencies to consider, as colon-separated pairs separated by comma. Example: foo:bar means foo make-depends on bar.')
+parser.add_argument('--checkdep', nargs='?', default="",
+                                              help='Additional check dependencies to consider, as colon-separated pairs separated by comma. Example: foo:bar means foo check-depends on bar.')
 parser.add_argument('package', nargs='+', help='Packages or pkgbases to rebuild')
 args = parser.parse_args()
 
@@ -155,13 +159,19 @@ for dep, pkgs in reverse_deps.items():
             G.add_edge(dep, pkg)
 
 
-for dep_pair in args.dep.split(","):
-    if not dep_pair:
-        continue
-    pkg, dep = dep_pair.split(":")
-    pkg = package_bases.get(pkg, pkg)
-    dep = package_bases.get(dep, dep)
-    G.add_edge(dep, pkg)
+for dep_arg, field in ((args.dep, "depends"),
+                       (args.makedep, "makedepends"),
+                       (args.checkdep, "checkdepends")):
+    for dep_pair in dep_arg.split(","):
+        if not dep_pair:
+            continue
+        pkg, dep = dep_pair.split(":")
+        pkg = package_bases.get(pkg, pkg)
+        dep = package_bases.get(dep, dep)
+        G.add_edge(dep, pkg)
+        if pkg != dep and pkg in package_db:
+            package_db[pkg][field].add(dep)
+            reverse_deps[dep].add(pkg)
 
 
 def flatten_frozenset(nodes):
